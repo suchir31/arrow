@@ -422,6 +422,8 @@ struct ThreadPool::State {
   // Are we shutting down?
   bool please_shutdown_ = false;
   bool quick_shutdown_ = false;
+  // Has Shutdown() returned?
+  bool shutdown_done_ = false;
 
   std::vector<std::shared_ptr<Resource>> kept_alive_resources_;
 
@@ -511,8 +513,14 @@ static void WorkerLoop(std::shared_ptr<ThreadPool::State> state,
   // 2) we can explicitly join() the trashcan threads to make sure all OS threads
   //    are exited before the ThreadPool is destroyed.  Otherwise subtle
   //    timing conditions can lead to false positives with Valgrind.
+  // If Shutdown() has already returned, it was called from this worker and
+  // nothing will join this thread, so it is detached instead.
   DCHECK_EQ(std::this_thread::get_id(), it->get_id());
-  state->finished_workers_.push_back(std::move(*it));
+  if (state->shutdown_done_) {
+    it->detach();
+  } else {
+    state->finished_workers_.push_back(std::move(*it));
+  }
   state->workers_.erase(it);
   if (state->please_shutdown_) {
     // Notify the function waiting in Shutdown().
@@ -604,6 +612,8 @@ int ThreadPool::GetActualCapacity() {
   return static_cast<int>(state_->workers_.size());
 }
 
+static void SetCurrentThreadPool(ThreadPool* pool);
+
 Status ThreadPool::Shutdown(bool wait) {
   std::unique_lock<std::mutex> lock(state_->mutex_);
 
@@ -613,7 +623,15 @@ Status ThreadPool::Shutdown(bool wait) {
   state_->please_shutdown_ = true;
   state_->quick_shutdown_ = !wait;
   state_->cv_.notify_all();
-  state_->cv_shutdown_.wait(lock, [this] { return state_->workers_.empty(); });
+  // A worker of this pool calling Shutdown(false), e.g. from ~ThreadPool, can only
+  // exit after its current task returns, so it does not wait for itself.
+  const size_t calling_workers = (!wait && OwnsThisThread()) ? 1 : 0;
+  if (calling_workers > 0) {
+    // The pool may be destroyed before the current task returns.
+    SetCurrentThreadPool(nullptr);
+  }
+  state_->cv_shutdown_.wait(lock,
+                            [&] { return state_->workers_.size() == calling_workers; });
   if (!state_->quick_shutdown_) {
     DCHECK_EQ(state_->pending_tasks_.size(), 0);
   } else {
@@ -621,6 +639,7 @@ Status ThreadPool::Shutdown(bool wait) {
     std::swap(state_->pending_tasks_, empty);
   }
   CollectFinishedWorkersUnlocked();
+  state_->shutdown_done_ = true;
   return Status::OK();
 }
 

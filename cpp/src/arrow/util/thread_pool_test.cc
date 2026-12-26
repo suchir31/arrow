@@ -761,6 +761,45 @@ TEST_F(TestThreadPool, QuickShutdown) {
 }
 
 #ifdef ARROW_ENABLE_THREADING
+// GH-46255
+TEST_F(TestThreadPool, DestroyFromOwnWorker) {
+  struct StateSentinel : public Executor::Resource {
+    explicit StateSentinel(Future<> released) : released(std::move(released)) {}
+    ~StateSentinel() override { released.MarkFinished(); }
+    Future<> released;
+  };
+
+  for (int threads : {1, 2}) {
+    ARROW_SCOPED_TRACE("threads = ", threads);
+    auto pool = this->MakeThreadPool(threads);
+    auto state_released = Future<>::Make();
+    pool->KeepAlive(std::make_shared<StateSentinel>(state_released));
+
+    // With two threads, another worker is busy while the pool is destroyed.
+    auto other_started = Future<>::Make();
+    auto other_unblock = Future<>::Make();
+    if (threads > 1) {
+      ASSERT_OK(pool->Spawn([other_started, other_unblock]() mutable {
+        other_started.MarkFinished();
+        other_unblock.Wait();
+      }));
+      ASSERT_FINISHES_OK(other_started);
+    }
+
+    auto task_done = Future<>::Make();
+    ASSERT_OK(pool->Spawn([pool = std::move(pool), other_unblock, task_done]() mutable {
+      other_unblock.MarkFinished();
+      pool.reset();
+      task_done.MarkFinished();
+    }));
+    ASSERT_FINISHES_OK(task_done);
+    // The pool state is released once the last worker has exited.
+    ASSERT_FINISHES_OK(state_released);
+  }
+}
+#endif
+
+#ifdef ARROW_ENABLE_THREADING
 TEST_F(TestThreadPool, SetCapacity) {
   auto pool = this->MakeThreadPool(5);
 
