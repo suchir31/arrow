@@ -113,6 +113,8 @@ SqlDataType GetDataTypeFromArrowFieldV3(const std::shared_ptr<Field>& field,
       return SqlDataType_TYPE_DATE;
     case Type::TIMESTAMP:
       return SqlDataType_TYPE_TIMESTAMP;
+    case Type::DECIMAL32:
+    case Type::DECIMAL64:
     case Type::DECIMAL128:
       return SqlDataType_DECIMAL;
     case Type::TIME32:
@@ -755,6 +757,10 @@ bool NeedArrayConversion(Type::type original_type_id, CDataType data_type) {
       return data_type != CDataType_UBIGINT;
     case Type::BINARY:
       return data_type != CDataType_BINARY;
+    case Type::DECIMAL32:
+    case Type::DECIMAL64:
+      // The NUMERIC accessor only reads decimal128 arrays.
+      return true;
     case Type::DECIMAL128:
       return data_type != CDataType_NUMERIC;
     case Type::DURATION:
@@ -884,6 +890,8 @@ CDataType ConvertArrowTypeToC(Type::type type_id, bool use_wide_char) {
       return CDataType_UBIGINT;
     case Type::BINARY:
       return CDataType_BINARY;
+    case Type::DECIMAL32:
+    case Type::DECIMAL64:
     case Type::DECIMAL128:
       return CDataType_NUMERIC;
     case Type::DATE64:
@@ -966,7 +974,20 @@ ArrayConvertTask GetConverter(Type::type original_type_id, CDataType target_type
       return CheckConversion(
           arrow::compute::CallFunction("cast", {first_converted_array}, &cast_options));
     };
-  } else if (original_type_id == Type::DECIMAL128 &&
+  } else if ((original_type_id == Type::DECIMAL32 ||
+              original_type_id == Type::DECIMAL64) &&
+             target_type == CDataType_NUMERIC) {
+    return [](const std::shared_ptr<Array>& original_array) {
+      // Keep the precision and scale of the column: the default decimal128 target has
+      // a scale of 0, which cannot hold fractional values.
+      const auto& type = original_array->type();
+      return CheckConversion(arrow::compute::Cast(
+          original_array,
+          arrow::decimal128(GetDecimalTypePrecision(type), GetDecimalTypeScale(type))));
+    };
+  } else if ((original_type_id == Type::DECIMAL32 ||
+              original_type_id == Type::DECIMAL64 ||
+              original_type_id == Type::DECIMAL128) &&
              (target_type == CDataType_CHAR || target_type == CDataType_WCHAR)) {
     return [=](const std::shared_ptr<Array>& original_array) {
       StringBuilder builder;

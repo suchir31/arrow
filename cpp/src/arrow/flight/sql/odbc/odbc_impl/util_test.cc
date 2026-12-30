@@ -17,13 +17,16 @@
 
 #include "arrow/flight/sql/odbc/odbc_impl/util.h"
 
+#include "arrow/flight/sql/odbc/odbc_impl/accessors/types.h"
 #include "arrow/flight/sql/odbc/odbc_impl/calendar_utils.h"
+#include "arrow/flight/sql/odbc/odbc_impl/flight_sql_result_set_accessors.h"
 
 #include "arrow/compute/initialize.h"
 #include "arrow/testing/builder.h"
 #include "arrow/testing/gtest_util.h"
 #include "arrow/testing/util.h"
 #include "arrow/util/checked_cast.h"
+#include "arrow/util/decimal.h"
 #include "arrow/util/time.h"
 #include "gtest/gtest.h"
 
@@ -165,6 +168,115 @@ TEST(Utils, StringToTimeArray) {
                                        {36000000000, 43200000000}, &expected);
 
   TestArrayConversion({"10:00", "12:00"}, expected, CDataType_TIME, Type::TIME64);
+}
+
+// Decimal types narrower than decimal128. The values include the largest magnitude of
+// each precision.
+struct NarrowDecimalCase {
+  std::shared_ptr<DataType> type;
+  // Has the same width as type.
+  std::shared_ptr<DataType> unscaled_type;
+  std::string unscaled_json;
+  std::string expected_json;
+};
+
+std::vector<NarrowDecimalCase> NarrowDecimalCases() {
+  return {
+      {decimal32(9, 2), int32(), "[123, -456, null, 999999999, -999999999]",
+       R"(["1.23", "-4.56", null, "9999999.99", "-9999999.99"])"},
+      {decimal32(9, -2), int32(), "[123, null, -999999999]",
+       R"(["1.23E+4", null, "-9.99999999E+10"])"},
+      {decimal32(5, 0), int32(), "[]", "[]"},
+      {decimal64(18, 3), int64(),
+       "[1234, -5678, null, 999999999999999999, -999999999999999999]",
+       R"(["1.234", "-5.678", null, "999999999999999.999", "-999999999999999.999"])"},
+      {decimal64(18, -3), int64(), "[123, null, -999999999999999999]",
+       R"(["1.23E+5", null, "-9.99999999999999999E+20"])"},
+      {decimal64(12, 0), int64(), "[]", "[]"},
+  };
+}
+
+// Calls check(array, expected) for each case, whole and sliced, where expected holds
+// the values of array as strings.
+template <typename Check>
+void ForEachNarrowDecimalArray(Check&& check) {
+  for (const auto& test_case : NarrowDecimalCases()) {
+    ASSERT_OK_AND_ASSIGN(auto array,
+                         ArrayFromJSON(test_case.unscaled_type, test_case.unscaled_json)
+                             ->View(test_case.type));
+    ASSERT_OK(array->ValidateFull());
+    auto expected = ArrayFromJSON(utf8(), test_case.expected_json);
+    for (int64_t offset : {0, 1}) {
+      if (offset > array->length()) continue;
+      ARROW_SCOPED_TRACE("type = ", *test_case.type, ", offset = ", offset);
+      check(array->Slice(offset), expected->Slice(offset));
+    }
+  }
+}
+
+// Reads a whole array through the accessor for SQL_C_NUMERIC, as strings.
+std::shared_ptr<Array> ReadNumericAsStrings(const std::shared_ptr<Array>& array) {
+  const int32_t precision = util::GetDecimalTypePrecision(array->type());
+  const int32_t scale = util::GetDecimalTypeScale(array->type());
+  const auto length = static_cast<size_t>(array->length());
+  std::vector<NUMERIC_STRUCT> buffer(length);
+  std::vector<ssize_t> str_len_buffer(length);
+  ColumnBinding binding(CDataType_NUMERIC, precision, scale, buffer.data(), 0,
+                        str_len_buffer.data());
+  Diagnostics diagnostics("Foo", "Foo", OdbcVersion::V_3);
+  int64_t value_offset = 0;
+  auto accessor = CreateAccessor(array.get(), CDataType_NUMERIC, nullptr);
+  EXPECT_EQ(length, accessor->GetColumnarData(&binding, 0, length, value_offset, false,
+                                              diagnostics, nullptr));
+
+  StringBuilder builder;
+  for (size_t i = 0; i < length; ++i) {
+    if (str_len_buffer[i] == NULL_DATA) {
+      ARROW_EXPECT_OK(builder.AppendNull());
+      continue;
+    }
+    EXPECT_EQ(precision, buffer[i].precision);
+    EXPECT_EQ(scale, buffer[i].scale);
+    Decimal128 value(buffer[i].val);
+    if (buffer[i].sign == 0) value.Negate();
+    ARROW_EXPECT_OK(builder.Append(value.ToString(buffer[i].scale)));
+  }
+  return builder.Finish().ValueOrDie();
+}
+
+// GH-55888
+TEST(Utils, NarrowDecimalTypeMapping) {
+  for (const auto& type : {decimal32(9, 2), decimal64(18, 3)}) {
+    ARROW_SCOPED_TRACE("type = ", *type);
+    EXPECT_EQ(SqlDataType_DECIMAL,
+              util::GetDataTypeFromArrowFieldV3(field("f", type), true));
+    EXPECT_EQ(CDataType_NUMERIC, util::ConvertArrowTypeToC(type->id(), true));
+  }
+}
+
+TEST(Utils, NarrowDecimalToNumeric) {
+  ForEachNarrowDecimalArray(
+      [](const std::shared_ptr<Array>& array, const std::shared_ptr<Array>& expected) {
+        ASSERT_TRUE(util::NeedArrayConversion(array->type_id(), CDataType_NUMERIC));
+        auto converted = convertArray(array, CDataType_NUMERIC);
+        ASSERT_OK(converted->ValidateFull());
+        AssertTypeEqual(*decimal128(util::GetDecimalTypePrecision(array->type()),
+                                    util::GetDecimalTypeScale(array->type())),
+                        *converted->type());
+        AssertArraysEqual(*expected, *ReadNumericAsStrings(converted), /*verbose=*/true);
+      });
+}
+
+TEST(Utils, NarrowDecimalToString) {
+  for (CDataType c_type : {CDataType_CHAR, CDataType_WCHAR}) {
+    ForEachNarrowDecimalArray(
+        [&](const std::shared_ptr<Array>& array, const std::shared_ptr<Array>& expected) {
+          ASSERT_TRUE(util::NeedArrayConversion(array->type_id(), c_type));
+          auto converted = convertArray(array, c_type);
+          ASSERT_OK(converted->ValidateFull());
+          AssertArraysEqual(*expected, *converted, /*verbose=*/true);
+        });
+  }
 }
 
 TEST(Utils, ConvertSqlPatternToRegexString) {
